@@ -1,0 +1,13 @@
+node_modules/
+out/
+tmp/
+remotion-tmp/
+public/
+.env*
+audio/_cache/
+audio/stem_*.wav
+voice/
+*.mp4
+*.pyc
+__pycache__/
+.DS_Store

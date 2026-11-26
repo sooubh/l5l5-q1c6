@@ -1,0 +1,205 @@
+name: render
+
+on:
+  workflow_dispatch:
+    inputs:
+      composition:
+        description: Composition ID
+        required: false
+        default: BridgeShort
+        type: string
+      frames:
+        description: Frame range (start-end)
+        required: false
+        default: 0-89
+        type: string
+      scale:
+        description: Output resolution WxH
+        required: false
+        default: 1080x1920
+        type: string
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.plan.outputs.matrix }}
+      scale_factor: ${{ steps.plan.outputs.scale_factor }}
+      frames: ${{ steps.plan.outputs.frames }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compute shot matrix and scale
+        id: plan
+        env:
+          COMP: ${{ inputs.composition }}
+          FRAMES: ${{ inputs.frames }}
+          SCALE_RES: ${{ inputs.scale }}
+        run: |
+          set -euo pipefail
+          COMP="${COMP:-BridgeShort}"
+          FRAMES="${FRAMES:-0-89}"
+          SCALE_RES="${SCALE_RES:-1080x1920}"
+          MATRIX=$(python3 scripts/plan_shots.py "$COMP" "$FRAMES" 20)
+          SCALE_FACTOR=$(python3 -c '
+          import re, sys
+          m = re.match(r"^\s*(\d+)\s*x\s*(\d+)\s*$", sys.argv[1])
+          if not m:
+              raise SystemExit("Invalid scale")
+          w = int(m.group(1))
+          print(f"{w / 1080:.6g}")
+          ' "$SCALE_RES")
+          echo "matrix=$MATRIX" >> "$GITHUB_OUTPUT"
+          echo "scale_factor=$SCALE_FACTOR" >> "$GITHUB_OUTPUT"
+          echo "frames=$FRAMES" >> "$GITHUB_OUTPUT"
+
+  render:
+    needs: plan
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 20
+      matrix: ${{ fromJson(needs.plan.outputs.matrix) }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Print runner specs
+        if: matrix.idx == '00'
+        run: |
+          echo "nproc=$(nproc)"
+          free -g
+
+      - name: Install ffmpeg and Chromium libraries
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          ASOUND_PKG="libasound2"
+          if apt-cache show libasound2t64 >/dev/null 2>&1; then
+            ASOUND_PKG="libasound2t64"
+          fi
+          sudo apt-get install -y -qq --no-install-recommends \
+            ffmpeg "$ASOUND_PKG" libatk1.0-0 libatk-bridge2.0-0 libc6 libcairo2 \
+            libcups2 libdbus-1-3 libexpat1 libfontconfig1 libgbm1 libgcc-s1 \
+            libglib2.0-0 libgtk-3-0 libnspr4 libnss3 libpango-1.0-0 \
+            libpangocairo-1.0-0 libstdc++6 libx11-6 libx11-xcb1 libxcb1 \
+            libxcomposite1 libxcursor1 libxdamage1 libxext6 libxfixes3 \
+            libxi6 libxkbcommon0 libxrandr2 libxrender1 libxshmfence1 \
+            libxtst6 libegl1 libgl1 libglu1-mesa libvulkan1 ca-certificates fonts-liberation
+
+      - name: Install npm dependencies
+        run: npm ci --silent
+
+      - name: Cache Remotion browser
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/remotion
+            node_modules/.remotion
+          key: remotion-browser-${{ runner.os }}-4.0.290
+
+      - name: Ensure Remotion browser and temp dir
+        run: |
+          set -euo pipefail
+          mkdir -p public out
+          REMOTION_TMP="${{ runner.temp }}/remotion-tmp"
+          mkdir -p "$REMOTION_TMP"
+          echo "REMOTION_TMP=$REMOTION_TMP" >> "$GITHUB_ENV"
+          echo "TEMP=$REMOTION_TMP" >> "$GITHUB_ENV"
+          echo "TMP=$REMOTION_TMP" >> "$GITHUB_ENV"
+          echo "TMPDIR=$REMOTION_TMP" >> "$GITHUB_ENV"
+          npx remotion browser ensure --log=error
+
+      - name: Render shot slice
+        env:
+          COMP: ${{ inputs.composition }}
+          RANGE: ${{ matrix.range }}
+          IDX: ${{ matrix.idx }}
+          SHOT: ${{ matrix.shot }}
+          SCALE: ${{ needs.plan.outputs.scale_factor }}
+        run: |
+          set -euo pipefail
+          COMP="${COMP:-BridgeShort}"
+          OUT="out/shot_${IDX}.mp4"
+          echo "Rendering slice ${IDX} (shot ${SHOT}, frames ${RANGE}, scale ${SCALE})"
+          T0=$(date +%s)
+          if ! npx remotion render src/index.ts "$COMP" "$OUT" \
+            --frames="$RANGE" --codec=h264 --crf=16 --scale="$SCALE" \
+            --gl=angle --log=error; then
+            echo "angle failed; falling back to swiftshader"
+            npx remotion render src/index.ts "$COMP" "$OUT" \
+              --frames="$RANGE" --codec=h264 --crf=16 --scale="$SCALE" \
+              --gl=swiftshader --log=error
+          fi
+          T1=$(date +%s)
+          echo "Slice ${IDX} rendered in $((T1 - T0))s"
+
+      - name: Upload shot artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: shot-${{ matrix.idx }}
+          path: out/shot_${{ matrix.idx }}.mp4
+          retention-days: 1
+
+  merge:
+    needs: [plan, render]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install ffmpeg
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq --no-install-recommends ffmpeg
+
+      - name: Download shot artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: shot-*
+          path: out/shots
+          merge-multiple: true
+
+      - name: Stitch shots and mix audio
+        env:
+          FRAMES: ${{ needs.plan.outputs.frames }}
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          python3 -c '
+          import glob, os
+          files = sorted(glob.glob("out/shots/shot_*.mp4"))
+          if not files:
+              raise SystemExit("No shot files found")
+          with open("out/concat.txt", "w") as f:
+              for p in files:
+                  f.write(f"file '\''{os.path.abspath(p)}'\''\n")
+          '
+          ffmpeg -hide_banner -loglevel error -y -f concat -safe 0 -i out/concat.txt -c copy out/stitched.mp4
+          START_FRAME="${FRAMES%%-*}"
+          START_SEC=$(python3 -c "print(f'{int(\"$START_FRAME\") / 30:.6f}')")
+          if [ -f audio/mix.wav ]; then
+            ffmpeg -hide_banner -loglevel error -y \
+              -i out/stitched.mp4 \
+              -ss "$START_SEC" -i audio/mix.wav \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v copy -c:a aac -b:a 192k -shortest \
+              out/final.mp4
+          else
+            ffmpeg -hide_banner -loglevel error -y \
+              -i out/stitched.mp4 \
+              -f lavfi -i anullsrc=r=48000:cl=stereo \
+              -map 0:v:0 -map 1:a:0 \
+              -c:v copy -c:a aac -b:a 192k -shortest \
+              out/final.mp4
+          fi
+
+      - name: Upload final MP4
+        uses: actions/upload-artifact@v4
+        with:
+          name: final-video
+          path: out/final.mp4
+          retention-days: 1
