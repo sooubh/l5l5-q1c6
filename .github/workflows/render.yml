@@ -129,11 +129,11 @@ jobs:
           T0=$(date +%s)
           if ! npx remotion render src/index.ts "$COMP" "$OUT" \
             --frames="$RANGE" --codec=h264 --crf=16 --scale="$SCALE" \
-            --gl=angle --log=error; then
+            --concurrency=1 --timeout=240000 --gl=angle --log=error; then
             echo "angle failed; falling back to swiftshader"
             npx remotion render src/index.ts "$COMP" "$OUT" \
               --frames="$RANGE" --codec=h264 --crf=16 --scale="$SCALE" \
-              --gl=swiftshader --log=error
+              --concurrency=1 --timeout=240000 --gl=swiftshader --log=error
           fi
           T1=$(date +%s)
           echo "Slice ${IDX} rendered in $((T1 - T0))s"
